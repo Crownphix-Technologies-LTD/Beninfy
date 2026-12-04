@@ -1,5 +1,9 @@
 # Pricing Release — Non-Destructive Rollback Procedure
 
+> Border fee policy is **management-confirmed** (corridor × trip-type per-passenger × pax;
+> Lagos↔Cotonou ₦5,000/₦10,000, Lagos↔Lomé ₦15,400/₦30,800, Lagos↔Accra ₦41,400/₦82,800).
+> This is a calculation/config concern only — no schema impact on the rollback below.
+
 Migration: `20261202120000_pricing_zones_and_snapshots` (additive).
 
 ## What the migration changes

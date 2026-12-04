@@ -155,7 +155,11 @@ function PaymentContent() {
 
   const legCount = tripType === 'round-trip' ? 2 : 1
   const rideFare = (dropoffFare ?? 0) * legCount
-  const borderFee = matchedRoute ? getRouteBorderFee(matchedRoute.id as RouteId, tripType) : 0
+  // getRouteBorderFee returns the per-passenger fee; the charge is per passenger.
+  const borderFeePerPassenger = matchedRoute
+    ? getRouteBorderFee(matchedRoute.id as RouteId, tripType)
+    : 0
+  const borderFee = borderFeePerPassenger * passengers
   const total = rideFare + borderFee
 
   const [provider, setProvider] = useState<PaymentProvider>('paystack')

@@ -294,7 +294,11 @@ function PassengerDetailsContent() {
 
   const legCount = tripType === 'round-trip' ? 2 : 1
   const rideFare = (dropoffFare ?? 0) * legCount
-  const borderFee = matchedRoute ? getRouteBorderFee(matchedRoute.id as RouteId, tripType) : 0
+  // getRouteBorderFee returns the per-passenger fee; the charge is per passenger.
+  const borderFeePerPassenger = matchedRoute
+    ? getRouteBorderFee(matchedRoute.id as RouteId, tripType)
+    : 0
+  const borderFee = borderFeePerPassenger * passengerCount
   const total = rideFare + borderFee
   const nationalityOptions = [
     t('nationalityNigerian'),

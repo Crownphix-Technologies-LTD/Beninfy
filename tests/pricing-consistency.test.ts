@@ -113,6 +113,28 @@ test('admin pricing interface can configure all four zone fares', async () => {
   }
 })
 
+test('website border fee display multiplies the per-passenger fee by passenger count', () => {
+  // The web pages previously displayed getRouteBorderFee() (per-passenger) without
+  // multiplying, understating the total and tripping PRICE_CHANGED on multi-pax.
+  const book = readFileSync('src/app/[locale]/rides/book/page.tsx', 'utf8')
+  const pay = readFileSync('src/app/[locale]/rides/pay/page.tsx', 'utf8')
+  assert.match(book, /borderFeePerPassenger[\s\S]*getRouteBorderFee/)
+  assert.match(book, /borderFee = borderFeePerPassenger \* passengerCount/)
+  assert.match(pay, /borderFeePerPassenger[\s\S]*getRouteBorderFee/)
+  assert.match(pay, /borderFee = borderFeePerPassenger \* passengers/)
+})
+
+test('confirmed per-passenger border fee catalog is preserved (not universal 5000)', async () => {
+  const { borderFees } = await import('../src/data/borderFees')
+  const by = new Map(borderFees.map((f) => [f.id, f]))
+  assert.equal(by.get('nigeria-benin')?.feePerPersonNGN, 5000)
+  assert.equal(by.get('nigeria-benin')?.feeRoundTripNGN, 10000)
+  assert.equal(by.get('benin-togo')?.feePerPersonNGN, 10400)
+  assert.equal(by.get('benin-togo')?.feeRoundTripNGN, 20800)
+  assert.equal(by.get('togo-ghana')?.feePerPersonNGN, 26000)
+  assert.equal(by.get('togo-ghana')?.feeRoundTripNGN, 52000)
+})
+
 test('released mobile clients are server-authoritative, not charged an unreviewed price', () => {
   const adapter = readFileSync('src/app/api/mobile/v1/customer/bookings/route.ts', 'utf8')
   // The adapter must not fabricate a price assertion; it forwards the client body

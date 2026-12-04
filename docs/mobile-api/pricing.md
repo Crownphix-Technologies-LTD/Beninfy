@@ -19,6 +19,16 @@ If a Lagos locality resolves to a specific zone, the backend uses that zone's `R
 
 Border fees come from `Route.borderFeeIds` and Prisma `BorderFee` records. They are per-passenger fees: the backend calculates `borderFeePerPassenger * passengers` and includes that total in the authoritative quote. Flutter must not multiply border fees locally.
 
+**Management-confirmed per-passenger fees** (same in both directions):
+
+| Corridor | One-way | Round-trip |
+| --- | --- | --- |
+| Lagos ↔ Cotonou | ₦5,000 | ₦10,000 |
+| Lagos ↔ Lomé | ₦15,400 | ₦30,800 |
+| Lagos ↔ Accra | ₦41,400 | ₦82,800 |
+
+`pricing.borderFee.perPassenger` is the corridor/trip-type fee; `pricing.borderFee.total` (and legacy `pricing.borderFees`) is `perPassenger × passengers`, multiplied exactly once. Domestic journeys carry no border fee.
+
 Bidirectional corridors:
 
 - Explicit reverse route records use their own `RoutePrice` and `borderFeeIds`.

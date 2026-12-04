@@ -39,12 +39,32 @@ The Lagos service polygon stays at latitude `6.8`. Raising it toward `6.95` woul
 
 Routes reference border fees through `Route.borderFeeIds`.
 
-Fee calculation:
+Fee calculation (**management-confirmed**):
 
 - one-way per passenger: sum `BorderFee.feePerPersonNGN` for the route's `borderFeeIds`;
 - round-trip per passenger: sum `BorderFee.feeRoundTripNGN` for the route's `borderFeeIds`;
-- total border fee: selected per-passenger sum multiplied by booking passenger count;
+- **total border fee = applicable corridor × trip-type per-passenger fee × passenger count** (multiplied exactly once);
+- the same fees apply in both travel directions (reverse corridors reuse the source fee ids);
+- domestic journeys without international crossings have no `borderFeeIds` and attract no border fee;
 - if a referenced fee is missing, quote/booking returns configuration failure instead of silently charging stale data.
+
+Approved per-passenger border fees (confirmed by management):
+
+| Corridor | One-way per passenger | Round-trip per passenger |
+| --- | --- | --- |
+| Lagos ↔ Cotonou | ₦5,000 | ₦10,000 |
+| Lagos ↔ Lomé | ₦15,400 | ₦30,800 |
+| Lagos ↔ Accra | ₦41,400 | ₦82,800 |
+
+Configurable catalog behind these totals (do not replace with a universal ₦5,000):
+
+| Border | One-way | Round-trip |
+| --- | --- | --- |
+| Nigeria–Benin | ₦5,000 | ₦10,000 |
+| Benin–Togo | ₦10,400 | ₦20,800 |
+| Togo–Ghana | ₦26,000 | ₦52,000 |
+
+Corridor composition: Lagos↔Cotonou = Nigeria–Benin; Lagos↔Lomé = Nigeria–Benin + Benin–Togo; Lagos↔Accra = Nigeria–Benin + Benin–Togo + Togo–Ghana.
 
 ## Shared Fare Core
 
