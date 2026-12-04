@@ -98,6 +98,21 @@ test('mobile booking adapter surfaces PRICE_CHANGED without collapsing to a gene
   assert.match(adapter, /mobileError\('PRICE_CHANGED'/)
 })
 
+test('admin pricing interface can configure all four zone fares', async () => {
+  const { ROUTE_PRICE_SCOPE_OPTIONS } = await import('../src/lib/routePriceScopes')
+  const values = ROUTE_PRICE_SCOPE_OPTIONS.map((o) => o.value)
+  for (const scope of ['default', 'mainland', 'island', 'extreme-mainland', 'extreme-island']) {
+    assert.ok(values.includes(scope as never), `scope option ${scope} present`)
+  }
+  // Both admin pricing endpoints accept Extreme scopes.
+  const create = readFileSync('src/app/api/admin/route-prices/route.ts', 'utf8')
+  const patch = readFileSync('src/app/api/admin/route-prices/[id]/route.ts', 'utf8')
+  for (const src of [create, patch]) {
+    assert.match(src, /'extreme-mainland'/)
+    assert.match(src, /'extreme-island'/)
+  }
+})
+
 test('released mobile clients are server-authoritative, not charged an unreviewed price', () => {
   const adapter = readFileSync('src/app/api/mobile/v1/customer/bookings/route.ts', 'utf8')
   // The adapter must not fabricate a price assertion; it forwards the client body

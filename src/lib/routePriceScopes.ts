@@ -2,8 +2,10 @@ import type { RoutePriceScope } from '@/data/pricing'
 
 export const ROUTE_PRICE_SCOPE_OPTIONS: Array<{ value: RoutePriceScope; label: string }> = [
   { value: 'default', label: 'Standard route fare' },
-  { value: 'mainland', label: 'Mainland pickup' },
-  { value: 'island', label: 'Island pickup' },
+  { value: 'mainland', label: 'Mainland' },
+  { value: 'island', label: 'Island' },
+  { value: 'extreme-mainland', label: 'Extreme Mainland' },
+  { value: 'extreme-island', label: 'Extreme Island' },
 ]
 
 export function routePriceScopeLabel(scope: string | null | undefined) {

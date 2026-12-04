@@ -10,7 +10,9 @@ import { propagateCategoryRoutePrice } from '@/lib/routePricePropagation'
 const patchSchema = z.object({
   routeId: z.string().trim().min(1).optional(),
   vehicleId: z.string().trim().min(1).optional(),
-  pricingScope: z.enum(['default', 'mainland', 'island']).optional(),
+  pricingScope: z
+    .enum(['default', 'mainland', 'island', 'extreme-mainland', 'extreme-island'])
+    .optional(),
   amountNGN: z.number().int().positive().optional(),
   notes: z.string().trim().nullable().optional(),
   syncFleetPrices: z.boolean().optional().default(false),
