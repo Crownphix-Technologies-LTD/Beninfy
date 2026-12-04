@@ -198,6 +198,24 @@ test(
             config: isolated,
           })
           assert.equal(zones.applicableFareZone, null)
+
+          // Even with coordinates inside the broad Lagos polygon, a deactivated
+          // approved Extreme locality must fail closed (never fall back to a cheaper
+          // geometric mainland/island zone).
+          const withCoords = resolveRouteFareZones({
+            route: forward!,
+            pickup: {
+              serviceArea: { city: 'Lagos', countryCode: 'NG' },
+              resolvedLocality: 'Sangotedo',
+              resolvedCountry: null,
+              resolvedCountryCode: 'NG',
+              latitude: 6.55,
+              longitude: 3.4,
+            },
+            destination: match('Cotonou', 'BJ'),
+            config: isolated,
+          })
+          assert.equal(withCoords.applicableFareZone, null, 'deactivated Extreme fails closed')
         } finally {
           await prisma.pricingLocality.update({ where: { id: sangotedo!.id }, data: { active: true } })
           invalidatePricingZoneCache()

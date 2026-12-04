@@ -124,6 +124,30 @@ test('website border fee display multiplies the per-passenger fee by passenger c
   assert.match(pay, /borderFee = borderFeePerPassenger \* passengers/)
 })
 
+test('an approved Extreme locality that is inactive fails closed, never a cheaper zone', async () => {
+  const { approvedExtremeZoneForLocality } = await import('../src/lib/pricingZones')
+  // All seven approved Extreme localities are known to the fail-closed guard.
+  for (const [name, zone] of [
+    ['Sangotedo', 'extreme-island'],
+    ['Awoyaya', 'extreme-island'],
+    ['Lakowe', 'extreme-island'],
+    ['Magodo', 'extreme-mainland'],
+    ['Sango Otta', 'extreme-mainland'],
+    ['Berger', 'extreme-mainland'],
+    ['Mowe', 'extreme-mainland'],
+  ] as const) {
+    assert.equal(approvedExtremeZoneForLocality(name), zone)
+    assert.equal(approvedExtremeZoneForLocality(name.toUpperCase()), zone)
+  }
+  // Standard localities are not treated as Extreme.
+  assert.equal(approvedExtremeZoneForLocality('Ikeja'), null)
+  assert.equal(approvedExtremeZoneForLocality('Lekki'), null)
+  // The resolver returns null (fail-closed) for a deactivated Extreme locality with
+  // coordinates instead of falling back to the geometric mainland/island zone.
+  const boundary = readFileSync('src/lib/mobile/routeLocationBoundary.ts', 'utf8')
+  assert.match(boundary, /approvedExtremeZoneForLocality\(locality\)/)
+})
+
 test('confirmed per-passenger border fee catalog is preserved (not universal 5000)', async () => {
   const { borderFees } = await import('../src/data/borderFees')
   const by = new Map(borderFees.map((f) => [f.id, f]))

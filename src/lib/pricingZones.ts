@@ -89,6 +89,27 @@ export const APPROVED_EXTREME_LOCALITIES: Array<{
   { name: 'Mowe', zone: 'extreme-mainland' },
 ]
 
+const APPROVED_EXTREME_LOCALITY_ZONE = new Map<string, PricingZoneCode>(
+  APPROVED_EXTREME_LOCALITIES.map((locality) => [
+    normalizeLocalityName(locality.name),
+    locality.zone,
+  ])
+)
+
+/**
+ * The approved zone for an acknowledged Extreme locality, or null if the name is
+ * not one of the seven approved Extreme localities. Used so that a deactivated
+ * Extreme locality fails closed instead of silently downgrading to a cheaper
+ * standard/geometric zone.
+ */
+export function approvedExtremeZoneForLocality(
+  localityName: string | null | undefined
+): PricingZoneCode | null {
+  const normalized = normalizeLocalityName(localityName)
+  if (!normalized) return null
+  return APPROVED_EXTREME_LOCALITY_ZONE.get(normalized) ?? null
+}
+
 /**
  * Folds a locality name into a stable comparison key: diacritics removed,
  * punctuation and hyphens collapsed to spaces, trimmed and lower-cased.

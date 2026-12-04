@@ -2,6 +2,7 @@ import type { Route } from '@/types'
 import type { MobileErrorCode } from '@/lib/mobile/errors'
 import type { LagosPickupArea } from '@/data/pricing'
 import {
+  approvedExtremeZoneForLocality,
   getCachedPricingZoneConfig,
   pricingZoneDefinition,
   resolveCoordinatePricingZone,
@@ -389,6 +390,14 @@ export function resolveLagosPickupFareZone(
   // 2. A specific configured locality name or alias.
   const byName = resolveLocalityPricingZone(locality, config)
   if (byName) return lagosPickupFareZone(byName.zone, config)
+
+  // 2b. An approved Extreme locality that is not active/allowed (e.g. deactivated
+  //     or its fare not yet configured) must fail closed, never fall back to a
+  //     cheaper geometric standard zone. This prevents a silent downgrade when the
+  //     locality row is inactive.
+  if (approvedExtremeZoneForLocality(locality)) {
+    return null
+  }
 
   // 3. Geographic evidence inside the approved Lagos service area. A point south
   //    of the island boundary is Island; any other in-service point is Mainland.
