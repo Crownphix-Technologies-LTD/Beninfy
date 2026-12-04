@@ -54,13 +54,22 @@ async function checkRateLimitOnce({ scope, identifier, limit, windowMs }: RateLi
   )
 }
 
+function isRetryableConflict(error: unknown) {
+  const candidate = error as { code?: string; meta?: { code?: string }; message?: string }
+  if (candidate?.code === 'P2034' || candidate?.code === '40001') return true
+  if (candidate?.meta?.code === '40001') return true
+  return typeof candidate?.message === 'string' && candidate.message.includes('40001')
+}
+
 export async function checkRateLimit(options: RateLimitOptions) {
-  try {
-    return await checkRateLimitOnce(options)
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
-      return checkRateLimitOnce(options)
+  // A serializable rate-limit transaction can lose a write race under bursts.
+  // Retry a few times so concurrency never surfaces a 500 to the client.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await checkRateLimitOnce(options)
+    } catch (error) {
+      if (isRetryableConflict(error) && attempt < 3) continue
+      throw error
     }
-    throw error
   }
 }

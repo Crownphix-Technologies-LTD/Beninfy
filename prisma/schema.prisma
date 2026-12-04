@@ -267,6 +267,7 @@ model Booking {
   passengers          Int
   priceNGN            Int
   discountNGN         Int                 @default(0)
+  pricingSnapshot     Json?
   couponId            String?
   couponCode          String?
   coupon              Coupon?             @relation(fields: [couponId], references: [id], onDelete: SetNull)
@@ -686,6 +687,46 @@ model Route {
   prices          RoutePrice[]
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
+}
+
+model PricingZone {
+  code        String             @id
+  label       String
+  labelFr     String?
+  sortOrder   Int                @default(0)
+  active      Boolean            @default(true)
+  localities  PricingLocality[]
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([active, sortOrder])
+}
+
+model PricingLocality {
+  id          String                  @id @default(cuid())
+  name        String
+  normalized  String                  @unique
+  zoneCode    String
+  zone        PricingZone             @relation(fields: [zoneCode], references: [code])
+  active      Boolean                 @default(true)
+  notes       String?
+  boundary    Json?
+  aliases     PricingLocalityAlias[]
+  createdAt   DateTime                @default(now())
+  updatedAt   DateTime                @updatedAt
+
+  @@index([zoneCode, active])
+}
+
+model PricingLocalityAlias {
+  id          String            @id @default(cuid())
+  localityId  String
+  locality    PricingLocality   @relation(fields: [localityId], references: [id], onDelete: Cascade)
+  alias       String
+  normalized  String            @unique
+  createdAt   DateTime          @default(now())
+
+  @@index([localityId])
 }
 
 model RoutePrice {

@@ -18,8 +18,11 @@ import {
   initializePaystackTransaction,
 } from '@/lib/paystack'
 import { checkRateLimit, requestIp } from '@/lib/rateLimit'
+import { openPaymentSession } from '@/lib/paymentSession'
 
 export const runtime = 'nodejs'
+
+const PAYMENT_SESSION_TTL_MS = 30 * 60 * 1000
 
 const initSchema = z.object({
   bookingId: z.string().min(1),
@@ -80,7 +83,6 @@ export async function POST(req: Request) {
     )
   }
 
-  const reference = `BFY-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`
   const email = requestEmail || bookingEmail || `booking-${booking.id}@beninfy.com`
   const origin = new URL(req.url).origin
   const customerName = parsed.data.passengerName || booking.passengerName || session?.user?.name || 'Beninfy Customer'
@@ -94,35 +96,44 @@ export async function POST(req: Request) {
     const secret = getPaystackSecret()
     if (!secret) return NextResponse.json({ error: 'Paystack secret key is not configured' }, { status: 503 })
 
-    const payment = await prisma.payment.upsert({
-      where: { reference },
-      update: {
-        bookingId: booking.id,
-        amountNGN: booking.priceNGN,
-        status: 'pending',
-        provider: 'paystack',
-        providerReference: null,
-        currencyCode: 'NGN',
-        checkoutAmount: booking.priceNGN,
-      },
-      create: {
-        bookingId: booking.id,
-        amountNGN: booking.priceNGN,
-        status: 'pending',
-        reference,
-        provider: 'paystack',
-        currencyCode: 'NGN',
-        checkoutAmount: booking.priceNGN,
-      },
+    // Serialized per booking+provider: concurrent calls reuse one pending session
+    // instead of each opening a separate live checkout.
+    const paymentSession = await openPaymentSession({
+      bookingId: booking.id,
+      provider,
+      amountNGN: booking.priceNGN,
+      currencyCode: 'NGN',
+      reference: `BFY-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`,
+      expiresAt: new Date(Date.now() + PAYMENT_SESSION_TTL_MS),
     })
 
+    if (paymentSession.alreadyPaid) {
+      return NextResponse.json(
+        { error: 'Payment has already been completed', code: 'PAYMENT_ALREADY_COMPLETED' },
+        { status: 409 }
+      )
+    }
+
+    if (!paymentSession.created && paymentSession.payment.providerCheckoutUrl) {
+      return NextResponse.json({
+        mode: 'paystack_redirect',
+        provider: 'paystack',
+        reference: paymentSession.payment.reference,
+        bookingId: booking.id,
+        authorizationUrl: paymentSession.payment.providerCheckoutUrl,
+        accessCode: paymentSession.payment.providerAccessCode,
+        reused: true,
+      })
+    }
+
+    const payment = paymentSession.payment
     let paystack: Awaited<ReturnType<typeof initializePaystackTransaction>>
     try {
       paystack = await initializePaystackTransaction({
         secret,
         email,
-        amountNGN: booking.priceNGN,
-        reference,
+        amountNGN: payment.amountNGN,
+        reference: payment.reference,
         callbackUrl: `${origin}/${parsed.data.locale}/rides/confirmed`,
         metadata: {
           bookingId: booking.id,
@@ -132,7 +143,10 @@ export async function POST(req: Request) {
         },
       })
     } catch (err) {
-      await prisma.payment.update({ where: { reference }, data: { status: 'failed' } })
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: { status: 'failed' },
+      })
       return NextResponse.json(
         { error: err instanceof Error ? err.message : 'Paystack payment initialization failed' },
         { status: 502 }
@@ -140,17 +154,22 @@ export async function POST(req: Request) {
     }
 
     await prisma.payment.update({
-      where: { reference },
-      data: { providerReference: paystack.reference },
+      where: { id: payment.id },
+      data: {
+        providerReference: paystack.reference,
+        providerCheckoutUrl: paystack.authorizationUrl,
+        providerAccessCode: paystack.accessCode,
+      },
     })
 
     return NextResponse.json({
       mode: 'paystack_redirect',
       provider: 'paystack',
-      reference,
+      reference: payment.reference,
       bookingId: booking.id,
       authorizationUrl: paystack.authorizationUrl,
       accessCode: paystack.accessCode,
+      reused: !paymentSession.created,
     })
   }
 
@@ -162,40 +181,36 @@ export async function POST(req: Request) {
   const businessId = getPayOnUsBusinessId()
   if (!businessId) return NextResponse.json({ error: 'PayOnUs business ID is not configured' }, { status: 503 })
 
-  await prisma.payment.upsert({
-    where: { reference },
-    update: {
-      bookingId: booking.id,
-      amountNGN: booking.priceNGN,
-      status: 'pending',
-      provider: 'payonus',
-      currencyCode: 'NGN',
-      checkoutAmount: booking.priceNGN,
-    },
-    create: {
-      bookingId: booking.id,
-      amountNGN: booking.priceNGN,
-      status: 'pending',
-      reference,
-      provider: 'payonus',
-      currencyCode: 'NGN',
-      checkoutAmount: booking.priceNGN,
-    },
+  const paymentSession = await openPaymentSession({
+    bookingId: booking.id,
+    provider,
+    amountNGN: booking.priceNGN,
+    currencyCode: 'NGN',
+    reference: `BFY-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`,
+    expiresAt: new Date(Date.now() + PAYMENT_SESSION_TTL_MS),
   })
+
+  if (paymentSession.alreadyPaid) {
+    return NextResponse.json(
+      { error: 'Payment has already been completed', code: 'PAYMENT_ALREADY_COMPLETED' },
+      { status: 409 }
+    )
+  }
 
   return NextResponse.json({
     mode: 'payonus_checkout',
     provider: 'payonus',
-    reference,
+    reference: paymentSession.payment.reference,
     bookingId: booking.id,
+    reused: !paymentSession.created,
     checkout: {
       businessId,
-      amount: booking.priceNGN,
+      amount: paymentSession.payment.amountNGN,
       currency: 'NGN',
       customerEmail: email,
       customerName,
       customerPhone: normalizePayOnUsPhone(parsed.data.passengerPhone || booking.passengerPhone || ''),
-      merchantCheckoutReference: reference,
+      merchantCheckoutReference: paymentSession.payment.reference,
       countryCode: 'NG',
       notificationUrl: `${origin}/api/payments/webhook`,
       redirectUrl: `${origin}/${parsed.data.locale}/rides/confirmed`,

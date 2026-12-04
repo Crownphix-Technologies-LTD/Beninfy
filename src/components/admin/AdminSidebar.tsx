@@ -26,6 +26,7 @@ const NAV_GROUPS = [
       { href: '/payments', label: 'Payments', icon: 'payments', hint: 'Collections', permission: 'payments' },
       { href: '/coupons', label: 'Coupons', icon: 'confirmation_number', hint: 'Discount codes', permission: 'coupons' },
       { href: '/route-prices', label: 'Prices', icon: 'sell', hint: 'Route fares', permission: 'pricing' },
+      { href: '/pricing-zones', label: 'Pricing zones', icon: 'map', hint: 'Lagos localities', permission: 'pricing' },
       { href: '/users', label: 'Users', icon: 'group', hint: 'Accounts', permission: 'users' },
       { href: '/notifications', label: 'Notifications', icon: 'notifications', hint: 'Messages & delivery', permission: 'users' },
       { href: '/audit-logs', label: 'Audit logs', icon: 'policy', hint: 'Security trail', permission: 'audit' },

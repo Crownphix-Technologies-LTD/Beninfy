@@ -71,10 +71,11 @@ export async function POST(req: Request) {
   }
 
   const body = await req.json().catch(() => null)
+  // Mobile clients are server-authoritative: never inject a fake price assertion.
+  // A client may still pass a signed `quoteRef` through from a prior quote.
   const payload = {
     ...(body && typeof body === 'object' ? body : {}),
     passengerEmail: guard.principal.email,
-    priceNGN: 0,
   }
 
   const webRequest = new Request(req.url, {
@@ -94,6 +95,9 @@ export async function POST(req: Request) {
     const message = data?.error ?? 'Booking could not be created'
     if (isMobileErrorCode(data?.code)) {
       return mobileError(data.code, message, response.status, data.details)
+    }
+    if (data?.code === 'PRICE_CHANGED') {
+      return mobileError('PRICE_CHANGED', message, response.status, data.details)
     }
     return mobileError(
       response.status === 409 ? 'TRIP_NOT_AVAILABLE' : 'VALIDATION_ERROR',

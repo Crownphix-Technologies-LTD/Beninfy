@@ -1,6 +1,8 @@
 import type { Prisma } from '@prisma/client'
 import {
   getRouteDropoffPrice as getLegacyRouteDropoffPrice,
+  isExtremePickupArea,
+  isLagosPickupArea,
   requiresLagosPickupArea,
   type LagosPickupArea,
   type RoutePriceScope,
@@ -19,6 +21,12 @@ export type BookingPricingInput = {
   vehicleName: string
   fleetVehicleId?: string | null
   fleetVehicleLabel?: string | null
+  /**
+   * Resolved Lagos pricing zone from whichever journey end is Lagos. This is the
+   * authoritative scope; it is applied for both outbound and inbound journeys.
+   */
+  pricingZone?: LagosPickupArea
+  /** Legacy alias for `pricingZone` (origin-only callers). */
   pickupArea?: LagosPickupArea
   pickupAreaRequired?: boolean
   passengerCount?: number
@@ -82,11 +90,12 @@ export async function calculateBookingPricing(
   const pricingTargetId = input.fleetVehicleId ?? input.vehicleId
   const pricingTargetName = input.fleetVehicleLabel ?? input.vehicleName
   const passengerCount = Math.max(1, Math.trunc(input.passengerCount ?? 1))
+  const resolvedZone = input.pricingZone ?? input.pickupArea
   const needsPickupArea =
     input.pickupAreaRequired ??
     requiresLagosPickupArea(pricingRouteId, pricingTargetId, pricingTargetName)
 
-  if (needsPickupArea && !input.pickupArea) {
+  if (needsPickupArea && !resolvedZone) {
     return {
       ok: false,
       code: 'PICKUP_AREA_REQUIRED',
@@ -94,7 +103,7 @@ export async function calculateBookingPricing(
     }
   }
 
-  const pricingScope = normalizePricingScope(input.pickupArea)
+  const pricingScope = normalizePricingScope(resolvedZone)
   const price = await lookupDatabaseDropoffFare({
     client,
     routeId: pricingRouteId,
@@ -118,7 +127,7 @@ export async function calculateBookingPricing(
       pricingRouteId,
       pricingTargetId,
       pricingTargetName,
-      input.pickupArea
+      resolvedZone
     )
     source = 'legacy-static'
   }
@@ -170,7 +179,7 @@ export async function getRouteStartingPriceNGN(routeId: string, client: PrismaCl
   const row = await client.routePrice.findFirst({
     where: {
       routeId,
-      pricingScope: { in: ['default', 'mainland', 'island'] },
+      pricingScope: { in: ['default', 'mainland', 'island', 'extreme-mainland', 'extreme-island'] },
     },
     orderBy: { amountNGN: 'asc' },
     select: { amountNGN: true },
@@ -186,7 +195,17 @@ async function lookupDatabaseDropoffFare(input: {
   fleetVehicleId?: string | null
   pricingScope: RoutePriceScope
 }) {
-  const scopes = input.pricingScope === 'default' ? ['default'] : [input.pricingScope, 'default']
+  // An authoritative Extreme zone must never fall back to the standard or
+  // `default` fare: the exact Extreme scope is required, otherwise the quote fails
+  // with PRICE_NOT_CONFIGURED. Standard zones (mainland/island) may fall back to
+  // an explicitly configured `default` corridor fare, preserving legacy behavior
+  // for corridors that are not zone-priced.
+  const scopes =
+    input.pricingScope === 'default'
+      ? ['default']
+      : isExtremePickupArea(input.pricingScope)
+        ? [input.pricingScope]
+        : [input.pricingScope, 'default']
   const targetIds = input.fleetVehicleId
     ? [input.fleetVehicleId, input.vehicleId]
     : [input.vehicleId]
@@ -211,7 +230,7 @@ async function lookupDatabaseDropoffFare(input: {
 }
 
 function normalizePricingScope(pickupArea?: LagosPickupArea): RoutePriceScope {
-  return pickupArea === 'mainland' || pickupArea === 'island' ? pickupArea : 'default'
+  return isLagosPickupArea(pickupArea) ? pickupArea : 'default'
 }
 
 function legacyStaticPricingFallbackEnabled() {

@@ -73,6 +73,8 @@ export type MobileErrorCode =
   | 'COUPON_INVALID'
   | 'COUPON_EXPIRED'
   | 'QUOTE_UNAVAILABLE'
+  | 'PRICE_CHANGED'
+  | 'PRICE_NOT_CONFIGURED'
   | 'ONBOARDING_INCOMPLETE'
   | 'PHONE_INVALID'
   | 'PHONE_VERIFICATION_REQUIRED'
@@ -308,6 +310,18 @@ export function mobileErrorFromCode(code: MobileErrorCode, message?: string) {
       return mobileError(code, message ?? 'Coupon code has expired', 410)
     case 'QUOTE_UNAVAILABLE':
       return mobileError(code, message ?? 'Fare quote is unavailable for this selection', 409)
+    case 'PRICE_NOT_CONFIGURED':
+      return mobileError(
+        code,
+        message ?? 'Pricing is not currently configured for this route and zone',
+        409
+      )
+    case 'PRICE_CHANGED':
+      return mobileError(
+        code,
+        message ?? 'The fare changed since your quote. Review the updated amount before paying.',
+        409
+      )
     case 'PAYMENT_AMOUNT_MISMATCH':
       return mobileError(code, message ?? 'Payment amount needs review', 409)
     case 'PAYMENT_FAILED':

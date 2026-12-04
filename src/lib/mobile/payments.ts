@@ -23,6 +23,7 @@ import {
   type MobileLaunchPaymentProvider,
 } from '@/lib/mobile/paymentPolicy'
 import { mobilePaymentNavigationTargets } from '@/lib/mobile/paymentNavigation'
+import { openPaymentSession } from '@/lib/paymentSession'
 
 export type MobilePaymentProvider = MobileLaunchPaymentProvider
 export type MobilePaymentStatus = 'pending' | 'paid' | 'failed' | 'amount_mismatch' | 'ops_review'
@@ -188,13 +189,6 @@ async function ownedBooking(bookingId: string, principal: MobilePrincipal) {
   })
 }
 
-function activePendingPayment(payments: PaymentForDto[], provider: MobilePaymentProvider) {
-  return (
-    payments.find((payment) => payment.provider === provider && payment.status === 'pending') ??
-    null
-  )
-}
-
 function successfulPayment(payments: PaymentForDto[]) {
   return payments.find((payment) => payment.status === 'paid') ?? null
 }
@@ -256,23 +250,6 @@ export async function initiateMobileBookingPayment({
     return { ok: false as const, code: currency.code, message: currency.message }
   }
 
-  const existing = activePendingPayment(booking.payments, provider)
-  if (existing && existing.expiresAt && existing.expiresAt > new Date()) {
-    return {
-      ok: true as const,
-      booking,
-      payment: existing,
-      dto: {
-        ...toMobilePaymentDto({ booking, payment: existing }),
-        checkoutConfig:
-          provider === 'payonus'
-            ? payOnUsCheckoutConfig({ origin, locale, booking, payment: existing })
-            : null,
-      },
-      reused: true,
-    }
-  }
-
   if (provider === 'paystack') {
     const configurationError = getPaystackConfigurationError()
     const secret = getPaystackSecret()
@@ -283,26 +260,40 @@ export async function initiateMobileBookingPayment({
         message: configurationError,
       }
     }
-    const reference = `BFY-M-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`
-    const payment = await prisma.payment.create({
-      data: {
-        bookingId: booking.id,
-        amountNGN: booking.priceNGN,
-        status: 'pending',
-        reference,
-        provider: 'paystack',
-        currencyCode: MOBILE_LAUNCH_CURRENCY,
-        checkoutAmount: booking.priceNGN,
-        expiresAt: paymentExpiresAt(),
-      },
+    // Serialized per booking+provider so concurrent calls never open two live
+    // checkouts; an existing live session is reused as-is.
+    const paymentSession = await openPaymentSession({
+      bookingId: booking.id,
+      provider,
+      amountNGN: booking.priceNGN,
+      currencyCode: MOBILE_LAUNCH_CURRENCY,
+      reference: `BFY-M-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`,
+      expiresAt: paymentExpiresAt(),
     })
+    if (paymentSession.alreadyPaid) {
+      return {
+        ok: false as const,
+        code: 'PAYMENT_ALREADY_COMPLETED' as const,
+        dto: toMobilePaymentDto({ booking, payment: paymentSession.payment }),
+      }
+    }
+    if (!paymentSession.created) {
+      return {
+        ok: true as const,
+        booking,
+        payment: paymentSession.payment,
+        dto: toMobilePaymentDto({ booking, payment: paymentSession.payment }),
+        reused: true,
+      }
+    }
+    const payment = paymentSession.payment
     try {
       const navigation = mobilePaymentNavigationTargets()
       const paystack = await initializePaystackTransaction({
         secret,
         email: booking.passengerEmail || principal.email || `booking-${booking.id}@beninfy.com`,
-        amountNGN: booking.priceNGN,
-        reference,
+        amountNGN: payment.amountNGN,
+        reference: payment.reference,
         callbackUrl: navigation.successUrl,
         cancelUrl: navigation.cancelUrl,
         metadata: {
@@ -348,28 +339,35 @@ export async function initiateMobileBookingPayment({
       message: configurationError,
     }
   }
-  const reference = `BFY-M-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`
-  const payment = await prisma.payment.create({
-    data: {
-      bookingId: booking.id,
-      amountNGN: booking.priceNGN,
-      status: 'pending',
-      reference,
-      provider: 'payonus',
-      currencyCode: MOBILE_LAUNCH_CURRENCY,
-      checkoutAmount: booking.priceNGN,
-      expiresAt: paymentExpiresAt(),
-    },
+  const paymentSession = await openPaymentSession({
+    bookingId: booking.id,
+    provider,
+    amountNGN: booking.priceNGN,
+    currencyCode: MOBILE_LAUNCH_CURRENCY,
+    reference: `BFY-M-${booking.id.slice(-6).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`,
+    expiresAt: paymentExpiresAt(),
   })
+  if (paymentSession.alreadyPaid) {
+    return {
+      ok: false as const,
+      code: 'PAYMENT_ALREADY_COMPLETED' as const,
+      dto: toMobilePaymentDto({ booking, payment: paymentSession.payment }),
+    }
+  }
   return {
     ok: true as const,
     booking,
-    payment,
+    payment: paymentSession.payment,
     dto: {
-      ...toMobilePaymentDto({ booking, payment }),
-      checkoutConfig: payOnUsCheckoutConfig({ origin, locale, booking, payment }),
+      ...toMobilePaymentDto({ booking, payment: paymentSession.payment }),
+      checkoutConfig: payOnUsCheckoutConfig({
+        origin,
+        locale,
+        booking,
+        payment: paymentSession.payment,
+      }),
     },
-    reused: false,
+    reused: !paymentSession.created,
   }
 }
 

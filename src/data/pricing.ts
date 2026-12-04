@@ -7,7 +7,7 @@ import type { RouteId, VehicleId, PriceRange } from '@/types'
  * through src/lib/bookingPricing.ts. The pickup-area requirement helpers remain
  * code-level policy until pickup zones become a backoffice-managed model.
  */
-export type LagosPickupArea = 'mainland' | 'island'
+export type LagosPickupArea = 'mainland' | 'island' | 'extreme-mainland' | 'extreme-island'
 export type RoutePriceScope = 'default' | LagosPickupArea
 export type ScopedRoutePriceOverride = Partial<Record<RoutePriceScope, number>>
 export type RoutePriceOverrideValue = number | ScopedRoutePriceOverride
@@ -288,6 +288,30 @@ export function getRouteBasePrice(routeId: RouteId): number {
   if (!price) return 0
   if (typeof price === 'object') return price.min
   return price
+}
+
+export const LAGOS_PICKUP_AREAS: LagosPickupArea[] = [
+  'mainland',
+  'island',
+  'extreme-mainland',
+  'extreme-island',
+]
+
+export function isLagosPickupArea(value: unknown): value is LagosPickupArea {
+  return typeof value === 'string' && (LAGOS_PICKUP_AREAS as readonly string[]).includes(value)
+}
+
+export function isExtremePickupArea(value: unknown): boolean {
+  return value === 'extreme-mainland' || value === 'extreme-island'
+}
+
+/**
+ * Extreme always wins so a customer can never downgrade an authoritative Extreme
+ * classification to a cheaper standard zone.
+ */
+export function comparePickupAreaPrecedence(a: LagosPickupArea, b: LagosPickupArea): number {
+  const rank = (area: LagosPickupArea) => (isExtremePickupArea(area) ? 0 : 1)
+  return rank(a) - rank(b)
 }
 
 /** Formats a price or range as a display string, e.g. "₦160,000" or "₦160,000–₦170,000" */

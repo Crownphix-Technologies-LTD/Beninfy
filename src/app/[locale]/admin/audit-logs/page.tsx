@@ -25,6 +25,7 @@ const ENTITY_TYPES = [
   'fleet_vehicle',
   'route',
   'route_price',
+  'pricing_locality',
   'tour',
   'user',
   'vehicle',

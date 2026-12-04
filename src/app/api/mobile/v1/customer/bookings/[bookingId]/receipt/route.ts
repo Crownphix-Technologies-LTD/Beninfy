@@ -3,6 +3,7 @@ import { requireMobilePrincipal } from '@/lib/mobile/auth'
 import { mobileError, mobileErrorFromCode } from '@/lib/mobile/errors'
 import { requireCompletedCustomerOnboarding } from '@/lib/mobile/onboarding'
 import { toPaymentHistoryDto } from '@/lib/mobile/customerProduct'
+import { toPersistedPricingBreakdown } from '@/lib/mobile/dtos'
 
 export const runtime = 'nodejs'
 
@@ -82,6 +83,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ bookingI
         balanceDueNGN,
         taxNGN: null,
       },
+      pricingBreakdown: toPersistedPricingBreakdown(booking.pricingSnapshot),
       coupon: booking.couponCode ? { code: booking.couponCode } : null,
       payments: booking.payments.map(toPaymentHistoryDto),
       notes: {

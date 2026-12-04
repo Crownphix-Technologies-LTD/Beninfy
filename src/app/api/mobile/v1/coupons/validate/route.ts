@@ -34,5 +34,7 @@ export async function POST(req: Request) {
         }
       : null,
     pricing: result.data.quote.pricing,
+    quoteRef: result.data.quote.quoteRef,
+    quoteExpiresAt: result.data.quote.quoteExpiresAt,
   })
 }

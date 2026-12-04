@@ -18,6 +18,8 @@ import {
   assertFleetVehicleAvailable,
 } from '@/lib/availability'
 import { validateCouponCode, normalizeCouponCode } from '@/lib/coupons'
+import { loadPricingZoneConfig } from '@/lib/pricingZones'
+import { canonicalPlaceKey, signQuoteReference, utcDay } from '@/lib/quoteReference'
 import type { MobileErrorCode } from '@/lib/mobile/errors'
 import {
   getRouteServiceArea,
@@ -26,6 +28,7 @@ import {
   validateRouteLocationBoundaries,
   type RouteLocationBoundaryResult,
   type RouteServiceAreaValidationMetadata,
+  type RouteServiceAreaMatch,
   type RouteLocationBoundaryInput,
 } from '@/lib/mobile/routeLocationBoundary'
 import type { Prisma } from '@prisma/client'
@@ -54,7 +57,14 @@ export const mobileDiscoverySelectionSchema = z.object({
   date: z.string().trim().optional(),
   returnDate: z.string().trim().optional().nullable(),
   passengers: z.number().int().positive().max(50).default(1),
-  pickupArea: z.enum(['mainland', 'island']).optional(),
+  // Optional, untrusted client hints. All four canonical zones are accepted so
+  // clients can echo their state, but the backend always re-derives the
+  // authoritative zone from the selected address.
+  pickupArea: z.enum(['mainland', 'island', 'extreme-mainland', 'extreme-island']).optional(),
+  destinationArea: z
+    .enum(['mainland', 'island', 'extreme-mainland', 'extreme-island'])
+    .optional()
+    .nullable(),
   pickupCity: z.string().trim().max(80).optional().nullable(),
   pickupCountry: z.string().trim().max(80).optional().nullable(),
   pickupCountryCode: z.string().trim().max(3).optional().nullable(),
@@ -223,6 +233,10 @@ export async function normalizeDiscoverySelection(
   const route = await resolveRoute(selection, client)
   if (!route) return { ok: false, code: 'ROUTE_NOT_FOUND', message: 'Route not found' }
 
+  // Ensure the database-backed locality configuration is loaded (respecting the
+  // short cache TTL) rather than falling back to the built-in snapshot.
+  await loadPricingZoneConfig(prisma).catch(() => null)
+
   const boundary = validateRouteLocationBoundaries({
     route,
     pickup: pickupLocationFromSelection(selection),
@@ -369,8 +383,15 @@ export async function calculateMobileAvailability(
       pickupServiceArea: normalized.data.locationMetadata.pickupServiceArea,
       destinationServiceArea: normalized.data.locationMetadata.destinationServiceArea,
       pickupResolvedLocality: normalized.data.locationMetadata.pickupServiceArea.resolvedLocality,
+      destinationResolvedLocality:
+        normalized.data.locationMetadata.destinationServiceArea.resolvedLocality,
+      pickupArea: normalized.data.locationMetadata.pickupFareZone?.pricingScope ?? null,
+      destinationArea: normalized.data.locationMetadata.destinationFareZone?.pricingScope ?? null,
       pickupFareZone: normalized.data.locationMetadata.pickupFareZone,
-      fareZone: normalized.data.locationMetadata.pickupFareZone,
+      destinationFareZone: normalized.data.locationMetadata.destinationFareZone,
+      applicableFareZone: normalized.data.locationMetadata.applicableFareZone,
+      fareZone: normalized.data.locationMetadata.applicableFareZone,
+      pricingEnd: normalized.data.locationMetadata.pricingEnd,
       availability,
       informationalOnly: true,
     },
@@ -406,7 +427,11 @@ export async function calculateMobileQuote(
       })
     : null
 
+  // The authoritative zone comes from whichever journey end is Lagos (origin or
+  // destination), so inbound journeys into Lagos are zone-priced too.
   const resolvedPickupArea = normalized.data.locationMetadata.pickupFareZone?.pricingScope
+  const resolvedDestinationArea = normalized.data.locationMetadata.destinationFareZone?.pricingScope
+  const applicableArea = normalized.data.locationMetadata.applicableFareZone?.pricingScope
 
   const fare = await calculateBookingPricing({
     routeId: normalized.data.route.id,
@@ -417,7 +442,7 @@ export async function calculateMobileQuote(
     fleetVehicleLabel: fleetVehicle?.label,
     tripType: normalized.data.selection.tripType,
     passengerCount: normalized.data.selection.passengers,
-    pickupArea: resolvedPickupArea,
+    pricingZone: applicableArea,
     pickupAreaRequired: false,
     client,
   })
@@ -428,7 +453,8 @@ export async function calculateMobileQuote(
       route: normalized.data.route,
       vehicle,
       fleetVehicle: fleetVehicle ? toFleetVehicleSafe(fleetVehicle) : null,
-      pickupFareZone: normalized.data.locationMetadata.pickupFareZone,
+      // Diagnostics report the authoritative zone actually used for the fare.
+      pickupFareZone: normalized.data.locationMetadata.applicableFareZone,
       pickupServiceArea: normalized.data.locationMetadata.pickupServiceArea,
       fareCode: fare.code,
       client,
@@ -437,7 +463,9 @@ export async function calculateMobileQuote(
     return {
       ok: false as const,
       code:
-        fare.code === 'PICKUP_AREA_REQUIRED' || fare.code === 'ROUTE_NOT_FOUND'
+        fare.code === 'PICKUP_AREA_REQUIRED' ||
+        fare.code === 'ROUTE_NOT_FOUND' ||
+        fare.code === 'PRICE_NOT_CONFIGURED'
           ? fare.code
           : 'QUOTE_UNAVAILABLE',
       message: fare.message,
@@ -495,6 +523,32 @@ export async function calculateMobileQuote(
 
   const discountNGN = coupon?.ok ? coupon.discountNGN : 0
   const totalNGN = Math.max(0, fare.subtotalNGN - discountNGN)
+
+  const quoteReference = signQuoteReference({
+    inputs: {
+      pricingRouteId: routePricingId(normalized.data.route),
+      pricingTargetId: fleetVehicle?.id ?? vehicle.id,
+      tripType: normalized.data.selection.tripType,
+      passengers: normalized.data.selection.passengers,
+      departureDay: utcDay(normalized.data.departureDate),
+      returnDay: normalized.data.returnDate ? utcDay(normalized.data.returnDate) : null,
+      couponCode: couponCode ?? null,
+      pricingScope: fare.pricingScope,
+      pickupKey: canonicalSelectionPlaceKey(
+        normalized.data.locationMetadata.pickupServiceArea,
+        normalized.data.selection
+      ),
+      destinationKey: canonicalSelectionPlaceKey(
+        normalized.data.locationMetadata.destinationServiceArea,
+        normalized.data.selection,
+        'destination'
+      ),
+    },
+    subtotal: fare.subtotalNGN,
+    discount: discountNGN,
+    total: totalNGN,
+    subject: context.userId ?? null,
+  })
   if (couponCode) {
     await logMobileCouponQuoteDiagnostics({
       couponCode,
@@ -524,12 +578,23 @@ export async function calculateMobileQuote(
         returnDate: normalized.data.returnDate?.toISOString() ?? null,
         passengers: normalized.data.selection.passengers,
         pickupArea: resolvedPickupArea ?? null,
+        destinationArea: resolvedDestinationArea ?? null,
+        applicableArea: applicableArea ?? null,
         pickupServiceArea: normalized.data.locationMetadata.pickupServiceArea,
         destinationServiceArea: normalized.data.locationMetadata.destinationServiceArea,
         pickupResolvedLocality: normalized.data.locationMetadata.pickupServiceArea.resolvedLocality,
+        destinationResolvedLocality:
+          normalized.data.locationMetadata.destinationServiceArea.resolvedLocality,
         pickupFareZone: normalized.data.locationMetadata.pickupFareZone,
-        fareZone: normalized.data.locationMetadata.pickupFareZone,
+        destinationFareZone: normalized.data.locationMetadata.destinationFareZone,
+        // Authoritative zone used for the fare, whichever end is Lagos. Clients
+        // should display this rather than assuming the pickup zone.
+        applicableFareZone: normalized.data.locationMetadata.applicableFareZone,
+        fareZone: normalized.data.locationMetadata.applicableFareZone,
+        pricingEnd: normalized.data.locationMetadata.pricingEnd,
         currency: 'NGN' as const,
+        quoteRef: quoteReference.quoteRef,
+        quoteExpiresAt: quoteReference.quoteExpiresAt,
         pricing: {
           oneWayDropoffFare: mobileMoney(fare.oneWayDropoffFare),
           legCount: fare.legCount,
@@ -605,9 +670,7 @@ async function logMobileQuoteUnavailableDiagnostics(input: MobileQuotePricingDia
   const requestedPricingScope = input.selection.pickupArea ?? 'default'
   const resolvedPricingScope = input.pickupFareZone?.pricingScope ?? 'default'
   const pricingScopes =
-    resolvedPricingScope === 'default'
-      ? ['default']
-      : ([resolvedPricingScope, 'default'] satisfies RoutePriceScope[])
+    resolvedPricingScope === 'default' ? ['default'] : ([resolvedPricingScope] satisfies RoutePriceScope[])
   const targetIds = input.fleetVehicle
     ? [input.fleetVehicle.id, input.vehicle.id]
     : [input.vehicle.id]
@@ -915,6 +978,32 @@ function destinationLocationFromSelection(
     latitude: selection.destinationLatitude ?? selection.dropoffLatitude,
     longitude: selection.destinationLongitude ?? selection.dropoffLongitude,
   }
+}
+
+/**
+ * Canonicalizes the resolved place for a journey end so a signed quote is bound
+ * to the exact pickup/destination the customer reviewed (not just its zone).
+ */
+function canonicalSelectionPlaceKey(
+  serviceArea: RouteServiceAreaMatch | null | undefined,
+  selection: MobileDiscoverySelection,
+  end: 'pickup' | 'destination' = 'pickup'
+): string {
+  if (end === 'pickup') {
+    return canonicalPlaceKey({
+      city: serviceArea?.resolvedLocality ?? selection.pickupCity ?? null,
+      countryCode: serviceArea?.serviceArea.countryCode ?? selection.pickupCountryCode ?? null,
+      latitude: selection.pickupLatitude ?? null,
+      longitude: selection.pickupLongitude ?? null,
+    })
+  }
+  return canonicalPlaceKey({
+    city: serviceArea?.resolvedLocality ?? selection.destinationCity ?? null,
+    countryCode:
+      serviceArea?.serviceArea.countryCode ?? selection.destinationCountryCode ?? null,
+    latitude: selection.destinationLatitude ?? selection.dropoffLatitude ?? null,
+    longitude: selection.destinationLongitude ?? selection.dropoffLongitude ?? null,
+  })
 }
 
 function parseTripDate(value: string) {

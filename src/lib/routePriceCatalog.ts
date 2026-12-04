@@ -1,5 +1,11 @@
 import { routes as defaultRoutes } from '@/data/routes'
-import { getRouteDropoffPrice, getRoutePrice, requiresLagosPickupArea, type RoutePriceScope } from '@/data/pricing'
+import {
+  getRouteDropoffPrice,
+  getRoutePrice,
+  isLagosPickupArea,
+  requiresLagosPickupArea,
+  type RoutePriceScope,
+} from '@/data/pricing'
 import type { RouteId, VehicleId } from '@/types'
 import { ensureDefaultRoutes } from '@/lib/routeCatalog'
 import { ensureDefaultVehicles } from '@/lib/vehicleCatalog'
@@ -91,7 +97,7 @@ function fixedRouteAmount(routeId: RouteId, vehicleId: VehicleId, vehicleName: s
 }
 
 function normalizeScope(scope: string | null | undefined): RoutePriceScope {
-  return scope === 'mainland' || scope === 'island' ? scope : 'default'
+  return isLagosPickupArea(scope) ? scope : 'default'
 }
 
 function priceKey(routeId: string, vehicleId: string, scope: RoutePriceScope) {

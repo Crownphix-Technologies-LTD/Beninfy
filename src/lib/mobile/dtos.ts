@@ -113,6 +113,21 @@ export type CustomerBookingSummaryDto = {
   paymentStatus: MobilePaymentStatus | null
 }
 
+export type PersistedPricingBreakdown = {
+  currency: 'NGN'
+  pricingScope: string | null
+  fareZone: { code: string; label: string; pricingScope: string } | null
+  vehicleFare: number | null
+  oneWayDropoffFare: number | null
+  legCount: number | null
+  passengerCount: number | null
+  borderFeePerPassenger: number | null
+  borderFeeTotal: number | null
+  subtotal: number | null
+  discount: number | null
+  total: number
+}
+
 export type CustomerBookingDetailDto = CustomerBookingSummaryDto & {
   pickupAddress: string | null
   pickupCoordinates: { latitude: number; longitude: number } | null
@@ -121,6 +136,8 @@ export type CustomerBookingDetailDto = CustomerBookingSummaryDto & {
   passengerName: string | null
   passengerEmail: string | null
   passengerPhone: string | null
+  discountNGN: number
+  pricingBreakdown: PersistedPricingBreakdown | null
   legs: BookingLegDto[]
   payments: PaymentDto[]
 }
@@ -496,6 +513,48 @@ export function toCustomerBookingSummaryDto(booking: {
   }
 }
 
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/**
+ * Projects the persisted pricing snapshot into the mobile breakdown contract.
+ * A historical booking with no snapshot returns null so Flutter shows the
+ * recorded total without inventing component amounts.
+ */
+export function toPersistedPricingBreakdown(
+  snapshot: unknown
+): PersistedPricingBreakdown | null {
+  if (!snapshot || typeof snapshot !== 'object') return null
+  const raw = snapshot as Record<string, unknown>
+  const scope = typeof raw.pricingScope === 'string' ? raw.pricingScope : null
+  const total = numberOrNull(raw.total)
+  if (total === null) return null
+  const label =
+    typeof raw.pricingScopeLabel === 'string' ? raw.pricingScopeLabel : (scope ?? null)
+  return {
+    currency: 'NGN',
+    pricingScope: scope,
+    fareZone:
+      scope && label
+        ? {
+            code: `lagos_${scope.replace(/-/g, '_')}`,
+            label,
+            pricingScope: scope,
+          }
+        : null,
+    vehicleFare: numberOrNull(raw.vehicleFare),
+    oneWayDropoffFare: numberOrNull(raw.oneWayDropoffFare),
+    legCount: numberOrNull(raw.legCount),
+    passengerCount: numberOrNull(raw.passengerCount),
+    borderFeePerPassenger: numberOrNull(raw.borderFeePerPassenger),
+    borderFeeTotal: numberOrNull(raw.borderFeeTotal),
+    subtotal: numberOrNull(raw.subtotal),
+    discount: numberOrNull(raw.discount),
+    total,
+  }
+}
+
 export function toCustomerBookingDetailDto(
   booking: Parameters<typeof toCustomerBookingSummaryDto>[0] & {
     pickupAddress: string | null
@@ -507,6 +566,8 @@ export function toCustomerBookingDetailDto(
     passengerName: string | null
     passengerEmail: string | null
     passengerPhone: string | null
+    discountNGN?: number
+    pricingSnapshot?: unknown
     legs: Parameters<typeof toBookingLegDto>[0][]
     payments: Parameters<typeof toPaymentDto>[0][]
   }
@@ -526,6 +587,8 @@ export function toCustomerBookingDetailDto(
     passengerName: booking.passengerName,
     passengerEmail: booking.passengerEmail,
     passengerPhone: booking.passengerPhone,
+    discountNGN: booking.discountNGN ?? 0,
+    pricingBreakdown: toPersistedPricingBreakdown(booking.pricingSnapshot),
     legs: booking.legs.map((leg) => toBookingLegDto(leg, booking.status)),
     payments: booking.payments.map(toPaymentDto),
   }

@@ -1,6 +1,14 @@
 import type { Route } from '@/types'
 import type { MobileErrorCode } from '@/lib/mobile/errors'
 import type { LagosPickupArea } from '@/data/pricing'
+import {
+  getCachedPricingZoneConfig,
+  pricingZoneDefinition,
+  resolveCoordinatePricingZone,
+  resolveLocalityPricingZone,
+  type PricingZoneCode,
+  type PricingZoneConfig,
+} from '@/lib/pricingZones'
 
 export type RouteLocationBoundaryInput = {
   city?: string | null
@@ -51,8 +59,8 @@ export type RouteServiceAreaMatch = {
 }
 
 export type LagosPickupFareZone = {
-  code: 'lagos_mainland' | 'lagos_island'
-  label: 'Mainland' | 'Island'
+  code: string
+  label: string
   pricingScope: LagosPickupArea
 }
 
@@ -70,7 +78,21 @@ type RouteFareZoneDefinition = LagosPickupFareZone & {
 export type RouteServiceAreaValidationMetadata = {
   pickupServiceArea: RouteServiceAreaMatch
   destinationServiceArea: RouteServiceAreaMatch
+  /** Lagos zone when Lagos is the pickup endpoint (legacy, origin-specific). */
   pickupFareZone: LagosPickupFareZone | null
+  /** Lagos zone when Lagos is the destination endpoint. */
+  destinationFareZone: LagosPickupFareZone | null
+  /** Authoritative zone actually used for pricing, from whichever endpoint is Lagos. */
+  applicableFareZone: LagosPickupFareZone | null
+  /** Which journey end supplied the authoritative zone. */
+  pricingEnd: 'pickup' | 'destination' | null
+}
+
+export type RouteFareZoneResolution = {
+  pickupFareZone: LagosPickupFareZone | null
+  destinationFareZone: LagosPickupFareZone | null
+  applicableFareZone: LagosPickupFareZone | null
+  pricingEnd: 'pickup' | 'destination' | null
 }
 
 const CITY_ALIASES: Record<string, string> = {
@@ -163,17 +185,17 @@ const SERVICE_AREAS: Record<string, RouteServiceArea> = {
   },
 }
 
-const LAGOS_MAINLAND_LOCALITIES = new Set(
-  ['Lagos', 'Ikeja', 'Badagry', 'Yaba', 'Surulere', 'Gbagada', 'Maryland', 'Ikorodu'].map(
-    normalizeSupportedRouteCity
-  )
-)
-
-const LAGOS_ISLAND_LOCALITIES = new Set(
-  ['Lekki', 'Victoria Island', 'Ikoyi', 'Lagos Island', 'Ajah', 'Oniru', 'Banana Island'].map(
-    normalizeSupportedRouteCity
-  )
-)
+export function lagosPickupFareZone(
+  zone: PricingZoneCode,
+  config?: PricingZoneConfig
+): LagosPickupFareZone {
+  const definition = pricingZoneDefinition(zone, config?.zones)
+  return {
+    code: `lagos_${zone.replace(/-/g, '_')}`,
+    label: definition.label,
+    pricingScope: zone,
+  }
+}
 
 const ROUTE_COUNTRY_CODES: Record<string, string> = {
   nigeria: 'NG',
@@ -312,9 +334,15 @@ export function locationMatchesRouteServiceArea({
 
   const normalizedResolvedCity = normalizeSupportedRouteCity(resolvedCity)
   const acceptedLocalities = serviceArea?.acceptedLocalities ?? [expectedCity]
-  const belongsToServiceArea = acceptedLocalities
-    .map(normalizeSupportedRouteCity)
-    .includes(normalizedResolvedCity)
+  // A broadly-scoped service area (Lagos) is the union of its static allow-list
+  // and the database-configured pricing localities (including approved Extreme
+  // localities) that resolve to a Lagos zone. Other service areas stay closed.
+  const isLagosServiceArea = normalizeSupportedRouteCity(expectedCity) === 'lagos'
+  const belongsToDynamicLocalities =
+    isLagosServiceArea && resolvedCity ? resolveLocalityPricingZone(resolvedCity) !== null : false
+  const belongsToServiceArea =
+    belongsToDynamicLocalities ||
+    acceptedLocalities.map(normalizeSupportedRouteCity).includes(normalizedResolvedCity)
 
   if (!belongsToServiceArea) {
     return {
@@ -345,34 +373,38 @@ export function locationMatchesRouteServiceArea({
 }
 
 export function resolveLagosPickupFareZone(
-  location: RouteLocationBoundaryInput | RouteServiceAreaMatch | null | undefined
+  location: RouteLocationBoundaryInput | RouteServiceAreaMatch | null | undefined,
+  config: PricingZoneConfig = getCachedPricingZoneConfig()
 ): LagosPickupFareZone | null {
   const coordinates = coordinatesFromLocation(location)
+  const locality = isServiceAreaMatch(location) ? location.resolvedLocality : location?.city
+
+  // 1. Specific configured locality boundaries (Extreme first) take precedence
+  //    over every standard classification.
+  if (coordinates) {
+    const byCoordinate = resolveCoordinatePricingZone(coordinates, config)
+    if (byCoordinate) return lagosPickupFareZone(byCoordinate.zone, config)
+  }
+
+  // 2. A specific configured locality name or alias.
+  const byName = resolveLocalityPricingZone(locality, config)
+  if (byName) return lagosPickupFareZone(byName.zone, config)
+
+  // 3. Geographic evidence inside the approved Lagos service area. A point south
+  //    of the island boundary is Island; any other in-service point is Mainland.
   if (coordinates) {
     const lagos = getRouteServiceArea('Lagos')
-    const matchingZone = lagos?.fareZones?.find((zone) =>
+    const inIsland = lagos?.fareZones?.some((zone) =>
       zone.boundary.some((polygon) => pointInPolygon(coordinates, polygon))
     )
-    if (matchingZone) {
-      return {
-        code: matchingZone.code,
-        label: matchingZone.label,
-        pricingScope: matchingZone.pricingScope,
-      }
-    }
+    if (inIsland) return lagosPickupFareZone('island', config)
     if (lagos?.boundary?.some((polygon) => pointInPolygon(coordinates, polygon))) {
-      return { code: 'lagos_mainland', label: 'Mainland', pricingScope: 'mainland' }
+      return lagosPickupFareZone('mainland', config)
     }
   }
 
-  const locality = isServiceAreaMatch(location) ? location.resolvedLocality : location?.city
-  const normalized = normalizeSupportedRouteCity(locality)
-  if (LAGOS_MAINLAND_LOCALITIES.has(normalized)) {
-    return { code: 'lagos_mainland', label: 'Mainland', pricingScope: 'mainland' }
-  }
-  if (LAGOS_ISLAND_LOCALITIES.has(normalized)) {
-    return { code: 'lagos_island', label: 'Island', pricingScope: 'island' }
-  }
+  // 4. A generic Lagos address with no specific locality or usable coordinates is
+  //    ambiguous. Fail closed so the caller requests a more precise address.
   return null
 }
 
@@ -409,6 +441,47 @@ function pointInPolygon(point: GeoPoint, polygon: GeoPolygon) {
   return inside
 }
 
+/**
+ * Resolves the Lagos pricing zone from whichever journey end is Lagos, in either
+ * direction. The authoritative `applicableFareZone` prefers the Lagos pickup when
+ * the origin is Lagos, otherwise the Lagos destination. Pickup and destination
+ * zones are reported independently for client display and legacy compatibility.
+ */
+export function resolveRouteFareZones({
+  route,
+  pickup,
+  destination,
+  config = getCachedPricingZoneConfig(),
+}: {
+  route: Pick<Route, 'from' | 'fromCountry' | 'to' | 'toCountry'>
+  pickup: RouteLocationBoundaryInput | RouteServiceAreaMatch | null | undefined
+  destination: RouteLocationBoundaryInput | RouteServiceAreaMatch | null | undefined
+  config?: PricingZoneConfig
+}): RouteFareZoneResolution {
+  const originIsLagos = normalizeSupportedRouteCity(route.from) === 'lagos'
+  const destinationIsLagos = normalizeSupportedRouteCity(route.to) === 'lagos'
+
+  const pickupFareZone = originIsLagos ? resolveLagosPickupFareZone(pickup, config) : null
+  const destinationFareZone = destinationIsLagos
+    ? resolveLagosPickupFareZone(destination, config)
+    : null
+
+  // The authoritative zone comes from the Lagos endpoint. When Lagos is the origin
+  // it is authoritative; otherwise the Lagos destination supplies it.
+  const applicableFareZone = pickupFareZone ?? destinationFareZone
+  const pricingEnd: 'pickup' | 'destination' | null = pickupFareZone
+    ? 'pickup'
+    : destinationFareZone
+      ? 'destination'
+      : null
+
+  return { pickupFareZone, destinationFareZone, applicableFareZone, pricingEnd }
+}
+
+/**
+ * Legacy origin-only resolver. Retained for callers that intentionally price only
+ * when Lagos is the pickup; new code should use {@link resolveRouteFareZones}.
+ */
 export function resolvePickupFareZoneForRoute({
   route,
   pickup,
@@ -445,12 +518,21 @@ export function validateRouteLocationBoundaries({
   })
   if (!destinationResult.ok) return destinationResult
 
+  const fareZones = resolveRouteFareZones({
+    route,
+    pickup: pickupResult.match,
+    destination: destinationResult.match,
+  })
+
   return {
     ok: true,
     metadata: {
       pickupServiceArea: pickupResult.match,
       destinationServiceArea: destinationResult.match,
-      pickupFareZone: resolvePickupFareZoneForRoute({ route, pickup: pickupResult.match }),
+      pickupFareZone: fareZones.pickupFareZone,
+      destinationFareZone: fareZones.destinationFareZone,
+      applicableFareZone: fareZones.applicableFareZone,
+      pricingEnd: fareZones.pricingEnd,
     },
   }
 }

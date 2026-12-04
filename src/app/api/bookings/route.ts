@@ -9,16 +9,21 @@ import { prisma } from '@/lib/prisma'
 import { vehicles as catalogVehicles } from '@/data/vehicles'
 import { calculateBookingPricing } from '@/lib/bookingPricing'
 import { findPublicRouteByCities, routePricingId } from '@/lib/routeCatalog'
-import {
-  resolvePickupFareZoneForRoute,
-  validateRouteLocationBoundaries,
-} from '@/lib/mobile/routeLocationBoundary'
+import { validateRouteLocationBoundaries } from '@/lib/mobile/routeLocationBoundary'
 import {
   assertFleetVehicleAvailable,
   assertVehicleTypeAvailable,
   findAvailableFleetVehicle,
 } from '@/lib/availability'
 import { normalizeCouponCode, validateCouponCode, lockCouponCodes } from '@/lib/coupons'
+import { loadPricingZoneConfig } from '@/lib/pricingZones'
+import {
+  canonicalPlaceKey,
+  evaluatePriceAcceptance,
+  signQuoteReference,
+  utcDay,
+  type QuoteInputs,
+} from '@/lib/quoteReference'
 import { notifyAutoAccountCreated, notifyBookingCreatedPending } from '@/lib/notifications'
 import { refreshStalePayments } from '@/lib/paymentMaintenance'
 import { checkRateLimit, requestIp } from '@/lib/rateLimit'
@@ -35,7 +40,17 @@ const createSchema = z.object({
   vehicleId: z.string().min(1),
   fleetVehicleId: z.string().min(1).optional(),
   passengers: z.number().int().positive().max(50),
-  priceNGN: z.number().int().nonnegative(),
+  // Optional price assertion. Never authoritative; only a cross-check. Mobile
+  // clients omit it (server-authoritative), web clients send their displayed total.
+  priceNGN: z.number().int().nonnegative().optional(),
+  // Server-signed reference to the exact quote the customer reviewed. Required to
+  // authorize a fare the customer saw before a re-price; a Boolean cannot.
+  quoteRef: z.string().trim().max(4096).optional(),
+  // Legacy price assertion from released web clients. Honored only on exact match.
+  quotedPriceNGN: z.number().int().nonnegative().optional(),
+  // Deprecated: a Boolean acceptance never authorizes an amount. Accepted only so
+  // older clients do not crash; it is ignored for authorization.
+  acceptChangedPrice: z.boolean().optional().default(false),
   passengerName: z.string().trim().max(100).optional(),
   passengerEmail: z.string().trim().email().optional().or(z.literal('')),
   passengerPhone: z.string().trim().max(40).optional(),
@@ -71,7 +86,13 @@ const createSchema = z.object({
   destinationCountry: z.string().trim().max(80).optional().nullable(),
   destinationCountryCode: z.string().trim().max(3).optional().nullable(),
   specialRequirements: z.string().trim().max(1000).optional(),
-  pickupArea: z.enum(['mainland', 'island']).optional(),
+  // Optional, untrusted zone hints. All canonical zones are accepted so clients
+  // can echo state, but pricing uses only the authoritative resolved zone.
+  pickupArea: z.enum(['mainland', 'island', 'extreme-mainland', 'extreme-island']).optional(),
+  destinationArea: z
+    .enum(['mainland', 'island', 'extreme-mainland', 'extreme-island'])
+    .optional()
+    .nullable(),
   couponCode: z.string().trim().max(60).optional(),
 })
 
@@ -84,8 +105,86 @@ class BookingAvailabilityError extends Error {
   }
 }
 
+class BookingPriceChangedError extends Error {
+  status = 409
+  details: {
+    quotedPriceNGN: number | null
+    serverPriceNGN: number
+    subtotalNGN: number
+    discountNGN: number
+    currencyCode: 'NGN'
+    requiresReview: true
+    reason?: string
+    /** A freshly signed reference for the new amount the customer must review. */
+    quoteRef?: string
+    quoteExpiresAt?: string
+  }
+
+  constructor(args: {
+    quotedPriceNGN: number | null
+    serverPriceNGN: number
+    subtotalNGN: number
+    discountNGN: number
+    reason?: string
+    quoteRef?: string
+    quoteExpiresAt?: string
+  }) {
+    super('The fare changed since your quote. Review the updated amount before paying.')
+    this.details = {
+      quotedPriceNGN: args.quotedPriceNGN,
+      serverPriceNGN: args.serverPriceNGN,
+      subtotalNGN: args.subtotalNGN,
+      discountNGN: args.discountNGN,
+      currencyCode: 'NGN',
+      requiresReview: true,
+      ...(args.reason ? { reason: args.reason } : {}),
+      ...(args.quoteRef ? { quoteRef: args.quoteRef } : {}),
+      ...(args.quoteExpiresAt ? { quoteExpiresAt: args.quoteExpiresAt } : {}),
+    }
+  }
+}
+
 function dateKey(date: Date) {
   return date.toISOString().slice(0, 10)
+}
+
+/**
+ * Builds a 409 error that also carries a freshly signed reference for the newly
+ * reviewed amount, so a legitimate client can re-consent exactly once and retry.
+ */
+function priceChangedError({
+  reason,
+  quotedPriceNGN,
+  subtotalNGN,
+  discountNGN,
+  total,
+  inputs,
+  subject,
+}: {
+  reason: string
+  quotedPriceNGN: number | null
+  subtotalNGN: number
+  discountNGN: number
+  total: number
+  inputs: QuoteInputs
+  subject: string | null
+}) {
+  const fresh = signQuoteReference({
+    inputs,
+    subtotal: subtotalNGN,
+    discount: discountNGN,
+    total,
+    subject,
+  })
+  return new BookingPriceChangedError({
+    quotedPriceNGN,
+    serverPriceNGN: total,
+    subtotalNGN,
+    discountNGN,
+    reason,
+    quoteRef: fresh.quoteRef,
+    quoteExpiresAt: fresh.quoteExpiresAt,
+  })
 }
 
 export async function POST(req: Request) {
@@ -187,6 +286,9 @@ export async function POST(req: Request) {
   if (!matchedRoute) {
     return NextResponse.json({ error: 'This route is not available for booking' }, { status: 400 })
   }
+  // Load the database-backed locality configuration so the authoritative write
+  // path classifies addresses against the current admin configuration.
+  await loadPricingZoneConfig(prisma).catch(() => null)
   const boundary = validateRouteLocationBoundaries({
     route: matchedRoute,
     pickup: {
@@ -210,10 +312,9 @@ export async function POST(req: Request) {
       { status: 400 }
     )
   }
-  const resolvedPickupArea = resolvePickupFareZoneForRoute({
-    route: matchedRoute,
-    pickup: boundary.metadata.pickupServiceArea,
-  })?.pricingScope
+  // Authoritative zone from whichever journey end is Lagos (origin or destination),
+  // so inbound journeys into Lagos are zone-priced consistently with the website.
+  const applicableArea = boundary.metadata.applicableFareZone?.pricingScope
   const selectedFleetVehicle = data.fleetVehicleId
     ? await prisma.fleetVehicle.findUnique({
         where: { id: data.fleetVehicleId },
@@ -238,7 +339,7 @@ export async function POST(req: Request) {
     fleetVehicleLabel: selectedFleetVehicle?.label,
     tripType: data.tripType,
     passengerCount: data.passengers,
-    pickupArea: resolvedPickupArea,
+    pricingZone: applicableArea,
     pickupAreaRequired: false,
   })
   if (!pricing.ok) {
@@ -249,6 +350,36 @@ export async function POST(req: Request) {
   }
   const subtotalNGN = pricing.subtotalNGN
   const normalizedCouponCode = data.couponCode ? normalizeCouponCode(data.couponCode) : ''
+
+  // Pricing inputs that a quote reference must bind to. Derived from the
+  // server-resolved route/target/scope and the selected addresses, never from
+  // client-supplied zone values.
+  const pricingInputs: QuoteInputs = {
+    pricingRouteId: routePricingId(matchedRoute),
+    pricingTargetId: selectedFleetVehicle?.id ?? vehicle.id,
+    tripType: data.tripType,
+    passengers: data.passengers,
+    departureDay: utcDay(departureDate),
+    returnDay: returnDate ? utcDay(returnDate) : null,
+    couponCode: normalizedCouponCode || null,
+    pricingScope: pricing.pricingScope,
+    pickupKey: canonicalPlaceKey({
+      city: boundary.metadata.pickupServiceArea.resolvedLocality ?? data.pickupCity ?? null,
+      countryCode: data.pickupCountryCode ?? null,
+      latitude: data.pickupLatitude ?? null,
+      longitude: data.pickupLongitude ?? null,
+    }),
+    destinationKey: canonicalPlaceKey({
+      city:
+        boundary.metadata.destinationServiceArea.resolvedLocality ??
+        data.destinationCity ??
+        data.dropoffCity ??
+        null,
+      countryCode: data.destinationCountryCode ?? data.dropoffCountryCode ?? null,
+      latitude: data.dropoffLatitude ?? null,
+      longitude: data.dropoffLongitude ?? null,
+    }),
+  }
 
   try {
     const booking = await prisma.$transaction(
@@ -325,6 +456,38 @@ export async function POST(req: Request) {
         const discountNGN = appliedCoupon?.discountNGN ?? 0
         const priceNGN = Math.max(0, subtotalNGN - discountNGN)
 
+        // Authorize only the exact fare the customer reviewed, proven by a signed
+        // quote reference bound to these pricing inputs and totals. A Boolean
+        // acceptance never authorizes an amount. Throwing rolls back the whole
+        // transaction, so no booking, coupon redemption, or availability hold
+        // persists when renewed acceptance is required.
+        const acceptance = evaluatePriceAcceptance({
+          quoteRef: data.quoteRef,
+          clientPriceNGN: data.quotedPriceNGN ?? data.priceNGN ?? null,
+          acceptChangedPrice: data.acceptChangedPrice,
+          inputs: pricingInputs,
+          subtotal: subtotalNGN,
+          discount: discountNGN,
+          total: priceNGN,
+          subject: session?.user?.id ?? null,
+        })
+        if (!acceptance.ok) {
+          throw priceChangedError({
+            reason: acceptance.reason,
+            quotedPriceNGN:
+              typeof data.quotedPriceNGN === 'number'
+                ? data.quotedPriceNGN
+                : typeof data.priceNGN === 'number'
+                  ? data.priceNGN
+                  : null,
+            subtotalNGN,
+            discountNGN,
+            total: priceNGN,
+            inputs: pricingInputs,
+            subject: session?.user?.id ?? null,
+          })
+        }
+
         if (appliedCoupon) {
           await tx.coupon.update({
             where: { id: appliedCoupon.coupon.id },
@@ -332,8 +495,30 @@ export async function POST(req: Request) {
           })
         }
 
+        const pricingSnapshot = {
+          version: 1,
+          currency: 'NGN',
+          tripType: data.tripType,
+          pricingScope: pricing.pricingScope,
+          pricingScopeLabel: pricing.pricingScope === 'default' ? null : pricing.pricingScope,
+          pricingTargetId: pricing.pricingTargetId,
+          oneWayDropoffFare: pricing.oneWayDropoffFare,
+          legCount: pricing.legCount,
+          vehicleFare: pricing.rideFareNGN,
+          passengerCount: data.passengers,
+          borderFeePerPassenger: pricing.borderFeePerPassengerNGN,
+          borderFeePassengerCount: pricing.borderFeePassengerCount,
+          borderFeeTotal: pricing.borderFeeNGN,
+          subtotal: subtotalNGN,
+          discount: discountNGN,
+          total: priceNGN,
+          couponCode: appliedCoupon?.coupon.code ?? null,
+          pricingSource: pricing.source,
+        }
+
         return tx.booking.create({
           data: {
+            pricingSnapshot,
             userId: bookingUser.id,
             from: data.from,
             to: data.to,
@@ -399,6 +584,12 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ booking }, { status: 201 })
   } catch (error) {
+    if (error instanceof BookingPriceChangedError) {
+      return NextResponse.json(
+        { error: error.message, code: 'PRICE_CHANGED', details: error.details },
+        { status: error.status }
+      )
+    }
     if (error instanceof BookingAvailabilityError) {
       return NextResponse.json({ error: error.message }, { status: error.status })
     }

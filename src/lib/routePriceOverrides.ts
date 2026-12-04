@@ -1,5 +1,10 @@
 import { prisma } from '@/lib/prisma'
-import type { RoutePriceOverrideValue, RoutePriceOverrides, RoutePriceScope } from '@/data/pricing'
+import {
+  isLagosPickupArea,
+  type RoutePriceOverrideValue,
+  type RoutePriceOverrides,
+  type RoutePriceScope,
+} from '@/data/pricing'
 
 export async function getRoutePriceOverrides(routeId?: string): Promise<RoutePriceOverrides> {
   const rows = await prisma.routePrice.findMany({
@@ -26,7 +31,7 @@ export async function getRoutePriceOverrides(routeId?: string): Promise<RoutePri
 }
 
 function normalizeRoutePriceScope(scope: string | null | undefined): RoutePriceScope {
-  return scope === 'mainland' || scope === 'island' ? scope : 'default'
+  return isLagosPickupArea(scope) ? scope : 'default'
 }
 
 function isScopedOverride(value: RoutePriceOverrideValue | undefined): value is Partial<Record<RoutePriceScope, number>> {

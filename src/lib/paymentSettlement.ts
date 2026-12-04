@@ -12,6 +12,13 @@ function dayWindow(date: Date) {
   return { startsAt, endsAt }
 }
 
+function isSerializationFailure(error: unknown) {
+  const candidate = error as { code?: string; meta?: { code?: string }; message?: string }
+  if (candidate?.code === '40001' || candidate?.meta?.code === '40001') return true
+  // Prisma surfaces raw driver errors; detect the Postgres SQLSTATE textually too.
+  return typeof candidate?.message === 'string' && candidate.message.includes('40001')
+}
+
 export async function markPaymentPaidAndReserveBooking({
   paymentId,
   bookingId,
@@ -188,10 +195,32 @@ export async function markPaymentPaidAndReserveBooking({
     if (settlement.ok) await notifyPaymentConfirmedPush(bookingId, paymentId).catch(() => null)
     return settlement
   } catch (error) {
+    // A serialization failure (Postgres 40001) means a concurrent settlement won
+    // the row lock and this transaction rolled back. Retrying is safe and keeps
+    // settlement idempotent instead of throwing to the caller.
+    if (isSerializationFailure(error)) {
+      return markPaymentPaidAndReserveBooking({ paymentId, bookingId, paymentData })
+    }
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
       (error.code === 'P2002' || error.code === 'P2034')
     ) {
+      // A concurrent settlement may have already confirmed this booking. In that
+      // case this duplicate must be a no-op, not a conflict.
+      const settled = await prisma.$transaction(async (tx) => {
+        const existing = await tx.payment.findUnique({
+          where: { id: paymentId },
+          select: { status: true },
+        })
+        const booking = await tx.booking.findUnique({
+          where: { id: bookingId },
+          select: { status: true },
+        })
+        return existing?.status === 'paid' || booking?.status === 'confirmed'
+      })
+      if (settled) {
+        return { ok: true as const, status: 'confirmed' as const, alreadySettled: true }
+      }
       await prisma.$transaction([
         prisma.payment.update({
           where: { id: paymentId },

@@ -165,6 +165,14 @@ function PaymentContent() {
   const [validatingCoupon, setValidatingCoupon] = useState(false)
   const [processing, setProcessing] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [priceReview, setPriceReview] = useState<{
+    quotedPriceNGN: number | null
+    serverPriceNGN: number
+    subtotalNGN: number
+    discountNGN: number
+    quoteRef?: string
+    quoteExpiresAt?: string
+  } | null>(null)
 
   const normalizedCouponInput = couponCode.trim().toUpperCase().replace(/\s+/g, '')
   const activeCoupon = appliedCoupon?.code === normalizedCouponInput ? appliedCoupon : null
@@ -198,6 +206,42 @@ function PaymentContent() {
     }
   }
 
+  const submitBooking = async (quoteRef?: string) => {
+    const bookingRes = await fetch('/api/bookings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from,
+        to,
+        date: date ? new Date(date).toISOString() : new Date().toISOString(),
+        returnDate: returnDate ? new Date(returnDate).toISOString() : undefined,
+        tripType,
+        vehicleId,
+        fleetVehicleId: fleetVehicle?.id,
+        passengers,
+        priceNGN: finalTotal,
+        quotedPriceNGN: finalTotal,
+        ...(quoteRef ? { quoteRef } : {}),
+        passengerName,
+        passengerEmail,
+        passengerPhone,
+        passportId,
+        nationality,
+        travelers,
+        pickupAddress,
+        pickupLatitude: Number.isFinite(pickupLatitude) ? pickupLatitude : undefined,
+        pickupLongitude: Number.isFinite(pickupLongitude) ? pickupLongitude : undefined,
+        dropoffAddress,
+        dropoffLatitude: Number.isFinite(dropoffLatitude) ? dropoffLatitude : undefined,
+        dropoffLongitude: Number.isFinite(dropoffLongitude) ? dropoffLongitude : undefined,
+        specialRequirements,
+        pickupArea,
+        couponCode: couponCode.trim() || undefined,
+      }),
+    })
+    return bookingRes
+  }
+
   const handlePay = async (e: React.FormEvent) => {
     e.preventDefault()
     setProcessing(true)
@@ -206,36 +250,17 @@ function PaymentContent() {
       if (overCapacity) {
         throw new Error(`${vehicleDisplayName ?? 'This vehicle'} can only carry ${vehicleCapacity} passengers`)
       }
-      const bookingRes = await fetch('/api/bookings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          from,
-          to,
-          date: date ? new Date(date).toISOString() : new Date().toISOString(),
-          returnDate: returnDate ? new Date(returnDate).toISOString() : undefined,
-          tripType,
-          vehicleId,
-          fleetVehicleId: fleetVehicle?.id,
-          passengers,
-          priceNGN: finalTotal,
-          passengerName,
-          passengerEmail,
-          passengerPhone,
-          passportId,
-          nationality,
-          travelers,
-          pickupAddress,
-          pickupLatitude: Number.isFinite(pickupLatitude) ? pickupLatitude : undefined,
-          pickupLongitude: Number.isFinite(pickupLongitude) ? pickupLongitude : undefined,
-          dropoffAddress,
-          dropoffLatitude: Number.isFinite(dropoffLatitude) ? dropoffLatitude : undefined,
-          dropoffLongitude: Number.isFinite(dropoffLongitude) ? dropoffLongitude : undefined,
-          specialRequirements,
-          pickupArea,
-          couponCode: couponCode.trim() || undefined,
-        }),
-      })
+      // Re-submitting after review uses the fresh signed reference the server
+      // issued for the updated amount, so acceptance is bound to that exact fare.
+      const bookingRes = await submitBooking(priceReview?.quoteRef)
+      if (bookingRes.status === 409) {
+        const review = await bookingRes.json().catch(() => ({}))
+        if (review?.code === 'PRICE_CHANGED' && review.details) {
+          setPriceReview(review.details)
+          setProcessing(false)
+          return
+        }
+      }
       if (bookingRes.status === 401) {
         setProcessing(false)
         router.replace(`/${locale}/login`)
@@ -556,6 +581,45 @@ function PaymentContent() {
                     </div>
                   )}
 
+                  {priceReview && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4">
+                      <p className="text-sm font-semibold text-amber-900">Your fare has changed</p>
+                      <p className="mt-1 text-xs leading-relaxed text-amber-800">
+                        The fare changed since your quote. Review the updated amount below, then
+                        continue to pay the server-confirmed total.
+                      </p>
+                      <div className="mt-3 space-y-1 text-xs text-amber-900">
+                        {priceReview.quotedPriceNGN !== null && (
+                          <div className="flex justify-between">
+                            <span>Previously shown</span>
+                            <span>{formatNGN(priceReview.quotedPriceNGN)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between">
+                          <span>Subtotal</span>
+                          <span>{formatNGN(priceReview.subtotalNGN)}</span>
+                        </div>
+                        {priceReview.discountNGN > 0 && (
+                          <div className="flex justify-between">
+                            <span>Discount</span>
+                            <span>-{formatNGN(priceReview.discountNGN)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between border-t border-amber-300 pt-1 font-semibold">
+                          <span>Updated total</span>
+                          <span>{formatNGN(priceReview.serverPriceNGN)}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPriceReview(null)}
+                        className="mt-2 text-xs font-semibold text-amber-900 underline"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
                   <button
                     type="submit"
                     disabled={processing || overCapacity}
@@ -566,6 +630,11 @@ function PaymentContent() {
                       <>
                         <span className="material-symbols-outlined animate-spin text-[20px]">progress_activity</span>
                         {t('processing')}
+                      </>
+                    ) : priceReview ? (
+                      <>
+                        <span className="material-symbols-outlined text-[20px]">price_check</span>
+                        Accept updated fare and pay {formatNGN(priceReview.serverPriceNGN)}
                       </>
                     ) : (
                       <>

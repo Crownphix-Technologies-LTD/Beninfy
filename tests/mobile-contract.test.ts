@@ -1890,7 +1890,9 @@ test('route location boundaries work for Lagos corridors and reverse projections
   assert.equal(validLagos.ok, true)
   if (validLagos.ok) {
     assert.equal(validLagos.metadata.pickupServiceArea.serviceArea.city, 'Lagos')
-    assert.equal(validLagos.metadata.pickupFareZone?.code, 'lagos_mainland')
+    // A generic "Lagos" address with no specific locality or coordinates must
+    // not be silently classified as Mainland; it requires clarification.
+    assert.equal(validLagos.metadata.pickupFareZone, null)
   }
 
   const wrongPickup = validateRouteLocationBoundaries({
@@ -2092,6 +2094,37 @@ test('lagos coordinate resolver classifies representative mainland, island and e
     assert.equal(result.ok, false, `${city} coordinates must not become Mainland fallback`)
     if (!result.ok) assert.equal(result.code, 'PICKUP_OUTSIDE_ROUTE_CITY')
   }
+})
+
+test('lagos northern service boundary does not authorize Ogun-state locations', () => {
+  const lagosCotonou = routes.find((route) => route.id === 'lagos-cotonou')!
+  // 6.95 would newly swallow Ogun-state towns (e.g. Ogijo, Itoikin) that are
+  // outside the approved Lagos service area. The boundary must remain at 6.8.
+  const outsideApprovedCoverage = [
+    ['Ogijo', 6.85, 3.55],
+    ['Itoikin', 6.9, 3.6],
+    ['Mowe', 6.82, 3.44],
+  ] as const
+  for (const [city, latitude, longitude] of outsideApprovedCoverage) {
+    const result = validateRouteLocationBoundaries({
+      route: lagosCotonou,
+      pickup: { city, countryCode: 'NG', latitude, longitude },
+      destination: { city: 'Cotonou', countryCode: 'BJ' },
+    })
+    assert.equal(result.ok, false, `${city} must remain outside the Lagos service area`)
+    if (!result.ok) assert.equal(result.code, 'PICKUP_OUTSIDE_ROUTE_CITY')
+  }
+})
+
+test('lagos generic address without locality or coordinates is not silently mainland', () => {
+  const lagosCotonou = routes.find((route) => route.id === 'lagos-cotonou')!
+  const generic = validateRouteLocationBoundaries({
+    route: lagosCotonou,
+    pickup: { city: 'Lagos', countryCode: 'NG' },
+    destination: { city: 'Cotonou', countryCode: 'BJ' },
+  })
+  assert.equal(generic.ok, true)
+  if (generic.ok) assert.equal(generic.metadata.pickupFareZone, null)
 })
 
 test('lagos coordinate resolver handles island-mainland boundary adjacency without gaps', () => {
@@ -2440,7 +2473,9 @@ test('mobile quote uses Lagos pickup scopes only when Lagos is the route origin'
       },
       routeId: 'lagos-cotonou',
       pickupFareZone: 'lagos_mainland',
+      destinationFareZone: null,
       pickupArea: 'mainland',
+      applicableArea: 'mainland',
       fare: 160000,
       scopes: ['mainland', 'default'],
     },
@@ -2459,11 +2494,14 @@ test('mobile quote uses Lagos pickup scopes only when Lagos is the route origin'
       },
       routeId: 'lagos-cotonou',
       pickupFareZone: 'lagos_island',
+      destinationFareZone: null,
       pickupArea: 'island',
+      applicableArea: 'island',
       fare: 180000,
       scopes: ['island', 'default'],
     },
     {
+      // Inbound journeys into Lagos are zone-priced from the Lagos destination.
       name: 'Cotonou to Lagos with Mainland destination',
       input: {
         routeId: 'lagos-cotonou',
@@ -2478,9 +2516,11 @@ test('mobile quote uses Lagos pickup scopes only when Lagos is the route origin'
       },
       routeId: reverseProjectionRouteId('lagos-cotonou'),
       pickupFareZone: null,
+      destinationFareZone: 'lagos_mainland',
       pickupArea: null,
+      applicableArea: 'mainland',
       fare: 160000,
-      scopes: ['default'],
+      scopes: ['mainland', 'default'],
     },
     {
       name: 'Cotonou to Lagos with Island destination',
@@ -2497,9 +2537,11 @@ test('mobile quote uses Lagos pickup scopes only when Lagos is the route origin'
       },
       routeId: reverseProjectionRouteId('lagos-cotonou'),
       pickupFareZone: null,
+      destinationFareZone: 'lagos_island',
       pickupArea: null,
-      fare: 160000,
-      scopes: ['default'],
+      applicableArea: 'island',
+      fare: 180000,
+      scopes: ['island', 'default'],
     },
   ] as const
 
@@ -2536,6 +2578,8 @@ test('mobile quote uses Lagos pickup scopes only when Lagos is the route origin'
       assert.equal(quote.data.quote.route.pricingRouteId, 'lagos-cotonou')
       assert.equal(quote.data.quote.pickupArea, quoteCase.pickupArea)
       assert.equal(quote.data.quote.pickupFareZone?.code ?? null, quoteCase.pickupFareZone)
+      assert.equal(quote.data.quote.destinationFareZone?.code ?? null, quoteCase.destinationFareZone)
+      assert.equal(quote.data.quote.applicableFareZone?.pricingScope, quoteCase.applicableArea)
       assert.equal(quote.data.quote.pricing.oneWayDropoffFare.value, quoteCase.fare)
       assert.equal(quote.data.quote.pricing.borderFee.perPassenger.value, 5000)
       assert.equal(quote.data.quote.pricing.borderFee.passengerCount, 2)
