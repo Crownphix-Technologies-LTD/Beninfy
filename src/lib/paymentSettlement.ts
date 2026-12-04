@@ -1,4 +1,5 @@
 import { notifyPaymentConfirmedPush, notifyTourBookingPush } from '@/lib/mobile/notifications'
+import { notifyPaymentIssue } from '@/lib/notifications'
 import { prisma } from '@/lib/prisma'
 import { Prisma } from '@prisma/client'
 import { ACTIVE_BLOCKING_LEG_STATUSES } from '@/lib/tripLifecycle'
@@ -17,6 +18,68 @@ function isSerializationFailure(error: unknown) {
   if (candidate?.code === '40001' || candidate?.meta?.code === '40001') return true
   // Prisma surfaces raw driver errors; detect the Postgres SQLSTATE textually too.
   return typeof candidate?.message === 'string' && candidate.message.includes('40001')
+}
+
+/**
+ * Records a genuine duplicate payment for the approved duplicate-payment recovery
+ * process (admin PaymentResolution workflow). A booking is fulfilled once by its
+ * owning payment; a second, genuinely-received payment for the same booking is
+ * never discarded and never re-fulfils the trip. Idempotent via the unique
+ * paymentId, so duplicate provider callbacks create exactly one resolution.
+ */
+async function flagDuplicatePaymentIfNeeded(
+  tx: Prisma.TransactionClient,
+  {
+    paymentId,
+    bookingId,
+    bookingOwnerPaymentId,
+  }: { paymentId: string; bookingId: string; bookingOwnerPaymentId: string | null }
+) {
+  // Same payment that already owns fulfilment: not a duplicate.
+  if (bookingOwnerPaymentId && bookingOwnerPaymentId === paymentId) return
+
+  const settling = await tx.payment.findUnique({
+    where: { id: paymentId },
+    select: {
+      id: true,
+      status: true,
+      amountNGN: true,
+      currencyCode: true,
+      provider: true,
+      providerReference: true,
+      booking: { select: { userId: true } },
+    },
+  })
+  // Only a genuinely paid payment is a duplicate charge to reconcile.
+  if (!settling || settling.status !== 'paid') return
+  const customerId = settling.booking?.userId
+  if (!customerId) return
+
+  await tx.paymentResolution.upsert({
+    where: { paymentId: settling.id },
+    update: {},
+    create: {
+      paymentId: settling.id,
+      bookingId,
+      customerId,
+      status: 'review_required',
+      reason: 'duplicate_payment_received',
+      amountNGN: settling.amountNGN,
+      currencyCode: settling.currencyCode,
+      provider: settling.provider,
+      providerReference: settling.providerReference,
+      customerMessageCode: 'refund_review_required',
+    },
+  })
+
+  await notifyPaymentIssue({
+    bookingId,
+    reference: settling.providerReference ?? settling.id,
+    provider: settling.provider,
+    status: 'duplicate_payment_received',
+    message:
+      'A second successful payment was received for an already-confirmed booking. Review for refund or credit.',
+  }).catch(() => null)
 }
 
 export async function markPaymentPaidAndReserveBooking({
@@ -107,6 +170,14 @@ export async function markPaymentPaidAndReserveBooking({
               ...paymentData,
               status: 'paid',
             },
+          })
+          // A genuine second charge on an already-fulfilled booking must be kept
+          // and flagged for the duplicate-payment recovery process, never silently
+          // absorbed or double-fulfilled.
+          await flagDuplicatePaymentIfNeeded(tx, {
+            paymentId,
+            bookingId,
+            bookingOwnerPaymentId: booking.paymentId,
           })
           return {
             ok: true as const,
